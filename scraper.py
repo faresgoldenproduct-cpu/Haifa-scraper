@@ -1,25 +1,21 @@
 import os
 import re
 import json
+import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
+from playwright.sync_api import sync_playwright
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY", "")
 
-# מחיר-ללא-תיווך ביד2 (הפרמטר priceOnly / הסינון הפנימי + בדיקת בעלות פרטית בנתוני העמוד)
 SEARCH_PAGES = [
     ("חיפה", "מכירה", "https://www.yad2.co.il/realestate/forsale?city=4000&broker=0"),
     ("חיפה", "השכרה", "https://www.yad2.co.il/realestate/forrent?city=4000&broker=0"),
     ("נוף הגליל", "מכירה", "https://www.yad2.co.il/realestate/forsale?city=1061&broker=0"),
     ("נוף הגליל", "השכרה", "https://www.yad2.co.il/realestate/forrent?city=1061&broker=0"),
 ]
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
-}
 
 AGENCY_KEYWORDS = (
     '"isAgency":true',
@@ -34,15 +30,6 @@ AGENCY_KEYWORDS = (
     "קלר וויליאמס",
     "רימקס",
 )
-
-
-def fetch_html(url: str) -> str:
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        html = resp.read().decode("utf-8", errors="ignore")
-        print(f"DEBUG {url} -> len={len(html)} | preview={html[:250]!r}")
-        return html
-
 
 
 def extract_item_links(html: str) -> list[str]:
@@ -113,33 +100,47 @@ def scrape_leads() -> list[dict]:
     seen_urls = set()
     leads = []
 
-    for city, deal_type, page_url in SEARCH_PAGES:
-        try:
-            html = fetch_html(page_url)
-        except Exception as e:
-            print(f"Error fetching {page_url}: {e}")
-            continue
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            locale="he-IL",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            viewport={"width": 1366, "height": 768},
+        )
+        page = context.new_page()
 
-        item_urls = extract_item_links(html)
-        print(f"{city} ({deal_type}): found {len(item_urls)} item links")
-
-        for item_url in item_urls:
-            if item_url in seen_urls:
-                continue
-            seen_urls.add(item_url)
-
+        for city, deal_type, page_url in SEARCH_PAGES:
             try:
-                item_html = fetch_html(item_url)
+                page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(5)
+                html = page.content()
             except Exception as e:
-                print(f"Error fetching item {item_url}: {e}")
+                print(f"Error loading {page_url}: {e}")
                 continue
 
-            if not is_private_listing(item_html):
-                print(f"Skipped agency listing: {item_url}")
-                continue
+            item_urls = extract_item_links(html)
+            print(f"{city} ({deal_type}): found {len(item_urls)} item links")
 
-            lead = parse_item_details(item_html, city, deal_type, item_url, now_iso)
-            leads.append(lead)
+            for item_url in item_urls[:15]:
+                if item_url in seen_urls:
+                    continue
+                seen_urls.add(item_url)
+
+                try:
+                    page.goto(item_url, wait_until="domcontentloaded", timeout=25000)
+                    time.sleep(3)
+                    item_html = page.content()
+                except Exception as e:
+                    print(f"Error loading item {item_url}: {e}")
+                    continue
+
+                if not is_private_listing(item_html):
+                    print(f"Skipped agency listing: {item_url}")
+                    continue
+
+                leads.append(parse_item_details(item_html, city, deal_type, item_url, now_iso))
+
+        browser.close()
 
     return leads
 
@@ -184,24 +185,4 @@ def insert_leads(leads: list[dict]) -> None:
         data=payload,
         method="POST",
         headers={
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json",
-            "Prefer": "return=representation",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-            print("Inserted leads response:")
-            print(body[:1500])
-    except urllib.error.HTTPError as e:
-        print(f"HTTP Error inserting leads: {e.code} {e.read().decode('utf-8', errors='ignore')}")
-    except Exception as e:
-        print(f"Error inserting leads: {e}")
-
-
-if __name__ == "__main__":
-    collected = scrape_leads()
-    print(f"Collected {len(collected)} private leads")
-    insert_leads(collected)
+            "apikey": SUPABASE_
