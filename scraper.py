@@ -39,7 +39,10 @@ AGENCY_KEYWORDS = (
 def fetch_html(url: str) -> str:
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=20) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+        html = resp.read().decode("utf-8", errors="ignore")
+        print(f"DEBUG {url} -> len={len(html)} | preview={html[:250]!r}")
+        return html
+
 
 
 def extract_item_links(html: str) -> list[str]:
