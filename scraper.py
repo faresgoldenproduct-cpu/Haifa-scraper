@@ -3,22 +3,181 @@ import re
 import json
 import urllib.request
 import urllib.error
-from html import unescape
 from datetime import datetime, timezone
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY", "")
+
+# מחיר-ללא-תיווך ביד2 (הפרמטר priceOnly / הסינון הפנימי + בדיקת בעלות פרטית בנתוני העמוד)
+SEARCH_PAGES = [
+    ("חיפה", "מכירה", "https://www.yad2.co.il/realestate/forsale?city=4000&broker=0"),
+    ("חיפה", "השכרה", "https://www.yad2.co.il/realestate/forrent?city=4000&broker=0"),
+    ("נוף הגליל", "מכירה", "https://www.yad2.co.il/realestate/forsale?city=1061&broker=0"),
+    ("נוף הגליל", "השכרה", "https://www.yad2.co.il/realestate/forrent?city=1061&broker=0"),
+]
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+AGENCY_KEYWORDS = (
+    '"isAgency":true',
+    '"is_agency":true',
+    '"merchant":true',
+    '"adType":"agency"',
+    '"ad_type":"agency"',
+    "תיווך",
+    "משרד תיווך",
+    "רי/מקס",
+    "אנגלו סכסון",
+    "קלר וויליאמס",
+    "רימקס",
+)
 
 
-def insert_leads(leads):
+def fetch_html(url: str) -> str:
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def extract_item_links(html: str) -> list[str]:
+    links = set()
+    for match in re.findall(r'https?://www\.yad2\.co\.il/realestate/item/[A-Za-z0-9_-]+', html):
+        links.add(match.split("?")[0])
+    for rel in re.findall(r'/realestate/item/[A-Za-z0-9_-]+', html):
+        links.add("https://www.yad2.co.il" + rel.split("?")[0])
+    return sorted(links)
+
+
+def is_private_listing(item_html: str) -> bool:
+    for kw in AGENCY_KEYWORDS:
+        if kw in item_html:
+            return False
+    return True
+
+
+def parse_item_details(item_html: str, city: str, deal_type: str, item_url: str, now_iso: str) -> dict:
+    title_match = re.search(r'<title>(.*?)</title>', item_html, re.DOTALL)
+    raw_title = re.sub(r'\s+', ' ', title_match.group(1)).strip() if title_match else f"{deal_type} - {city}"
+    raw_title = raw_title.replace(" | יד2", "").strip()
+
+    price = None
+    price_match = re.search(r'"price"\s*:\s*(\d+)', item_html)
+    if price_match:
+        price = int(price_match.group(1))
+
+    rooms = None
+    rooms_match = re.search(r'"rooms"\s*:\s*([0-9.]+)', item_html)
+    if rooms_match:
+        rooms = float(rooms_match.group(1))
+
+    sqm = None
+    sqm_match = re.search(r'"squareMeters"\s*:\s*(\d+)', item_html) or re.search(r'"sqm"\s*:\s*(\d+)', item_html)
+    if sqm_match:
+        sqm = int(sqm_match.group(1))
+
+    neighborhood = None
+    neigh_match = re.search(r'"neighborhood"\s*:\s*"([^"]+)"', item_html)
+    if neigh_match:
+        neighborhood = neigh_match.group(1)
+
+    street = None
+    street_match = re.search(r'"street"\s*:\s*"([^"]+)"', item_html)
+    if street_match:
+        street = street_match.group(1)
+
+    return {
+        "source": "yad2_private",
+        "deal_type": deal_type,
+        "city": city,
+        "neighborhood": neighborhood,
+        "street": street,
+        "rooms": rooms,
+        "sqm": sqm,
+        "price": price,
+        "title": raw_title[:200],
+        "url": item_url,
+        "status": "חדש",
+        "first_seen": now_iso,
+        "created_at": now_iso,
+    }
+
+
+def scrape_leads() -> list[dict]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    seen_urls = set()
+    leads = []
+
+    for city, deal_type, page_url in SEARCH_PAGES:
+        try:
+            html = fetch_html(page_url)
+        except Exception as e:
+            print(f"Error fetching {page_url}: {e}")
+            continue
+
+        item_urls = extract_item_links(html)
+        print(f"{city} ({deal_type}): found {len(item_urls)} item links")
+
+        for item_url in item_urls:
+            if item_url in seen_urls:
+                continue
+            seen_urls.add(item_url)
+
+            try:
+                item_html = fetch_html(item_url)
+            except Exception as e:
+                print(f"Error fetching item {item_url}: {e}")
+                continue
+
+            if not is_private_listing(item_html):
+                print(f"Skipped agency listing: {item_url}")
+                continue
+
+            lead = parse_item_details(item_html, city, deal_type, item_url, now_iso)
+            leads.append(lead)
+
+    return leads
+
+
+def get_existing_urls() -> set[str]:
     if not SUPABASE_URL or not SUPABASE_KEY:
-        raise RuntimeError("Missing SUPABASE_URL or SUPABASE_KEY")
-
-    url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/leads"
-    payload = json.dumps(leads).encode("utf-8")
-
+        return set()
+    endpoint = f"{SUPABASE_URL}/rest/v1/leads?select=url"
     req = urllib.request.Request(
-        url,
+        endpoint,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return {row["url"] for row in data if row.get("url")}
+    except Exception as e:
+        print(f"Warning fetching existing urls: {e}")
+        return set()
+
+
+def insert_leads(leads: list[dict]) -> None:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        print("Missing SUPABASE_URL or SUPABASE_KEY environment variables.")
+        return
+
+    existing_urls = get_existing_urls()
+    new_leads = [lead for lead in leads if lead["url"] not in existing_urls]
+    print(f"New unique private leads to insert: {len(new_leads)}")
+
+    if not new_leads:
+        return
+
+    endpoint = f"{SUPABASE_URL}/rest/v1/leads"
+    payload = json.dumps(new_leads, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
         data=payload,
         method="POST",
         headers={
@@ -28,72 +187,18 @@ def insert_leads(leads):
             "Prefer": "return=representation",
         },
     )
-
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             body = resp.read().decode("utf-8", errors="ignore")
-            print("Inserted leads response:", body)
+            print("Inserted leads response:")
+            print(body[:1500])
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"Supabase HTTP {e.code}: {err_body}")
-
-
-def fetch_city_listings(url: str, city: str, now_iso: str) -> list[dict]:
-    leads = []
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-
-        for href, raw_text in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html, flags=re.S | re.I):
-            clean_text = " ".join(unescape(re.sub(r"<[^>]+>", " ", raw_text)).split())
-            if len(clean_text) < 12:
-                continue
-            if any(k in clean_text for k in ["חדרים", "דירה", "קוטג", "פנטהאוז", "למכירה", "להשכרה"]):
-                full_url = href if href.startswith("http") else f"https://www.yad2.co.il{href}"
-                price_match = re.search(r"([\d,]+)\s*(?:₪|ש\"ח)", clean_text)
-                price = int(price_match.group(1).replace(",", "")) if price_match else None
-                leads.append({
-                    "city": city,
-                    "title": clean_text[:200],
-                    "price": price,
-                    "url": full_url[:500],
-                    "created_at": now_iso,
-                })
-    except Exception as exc:
-        print(f"Error scraping {city}: {exc}")
-    return leads
-
-
-def main():
-    now_iso = datetime.now(timezone.utc).isoformat()
-    pages = [
-        ("חיפה", "https://www.yad2.co.il/realestate/forsale?topArea=2&area=10"),
-        ("חיפה", "https://www.yad2.co.il/realestate/forrent?topArea=2&area=10"),
-        ("נוף הגליל", "https://www.yad2.co.il/realestate/forsale?topArea=2&area=15"),
-        ("נוף הגליל", "https://www.yad2.co.il/realestate/forrent?topArea=2&area=15"),
-    ]
-
-    leads = []
-    seen_urls = set()
-    for city, url in pages:
-        for item in fetch_city_listings(url, city, now_iso):
-            if item["url"] not in seen_urls:
-                seen_urls.add(item["url"])
-                leads.append(item)
-
-    print(f"Collected {len(leads)} leads")
-    if leads:
-        insert_leads(leads)
-    else:
-        print("No leads found to insert.")
+        print(f"HTTP Error inserting leads: {e.code} {e.read().decode('utf-8', errors='ignore')}")
+    except Exception as e:
+        print(f"Error inserting leads: {e}")
 
 
 if __name__ == "__main__":
-    main()
+    collected = scrape_leads()
+    print(f"Collected {len(collected)} private leads")
+    insert_leads(collected)
